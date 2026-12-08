@@ -1,0 +1,72 @@
+name: AutoDev control worker
+
+# autodev#1677 (goal #1636 F6c): one dry-run cycle of hold release per run.
+# Design: https://github.com/LPStruiksma/autodev/blob/main/docs/agents/cloud-control-plane.md
+# The worker code is bin/autodev-control-worker.mjs on trusted autodev main; this file only
+# mints the App token, checks out that main and runs it.
+# - Triggers: repository_dispatch `autodev-wake` (the receiver of option A, not built yet),
+#   hourly schedule, workflow_dispatch. Never pull_request, pull_request_target or issue_comment.
+# - Writes: lease commits on `control-state` with this repository's own GITHUB_TOKEN; failure
+#   records on the private ledger autodev#2191 with the App token. No item write exists in dry run.
+# - Kill switch: repository variable AUTODEV_CONTROL_PLANE (anything but `on`: the cloud yields or
+#   stands by). Budget threshold: repository variable AUTODEV_MINUTES_THRESHOLD (missing = yield).
+
+on:
+  repository_dispatch:
+    types: [autodev-wake]
+  schedule:
+    # A cadence, not a guarantee; GitHub may delay scheduled runs.
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: autodev-control-worker
+  cancel-in-progress: false
+
+jobs:
+  cycle:
+    runs-on: ubuntu-slim
+    timeout-minutes: 15
+    permissions:
+      # Lease commits on control-state only; the main ruleset requires a pull request.
+      contents: write
+    steps:
+      - name: Check out this repository (token script)
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          path: control
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+
+      - name: Mint the worker App token
+        id: app
+        env:
+          WORKER_APP_ID: ${{ secrets.WORKER_APP_ID }}
+          WORKER_APP_PRIVATE_KEY: ${{ secrets.WORKER_APP_PRIVATE_KEY }}
+        run: node control/scripts/app-token.mjs
+
+      - name: Check out trusted autodev main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: LPStruiksma/autodev
+          ref: main
+          path: autodev
+          fetch-depth: 1
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: false
+
+      - name: Run one worker cycle (dry run)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          AUTODEV_APP_TOKEN: ${{ steps.app.outputs.token }}
+          BILLING_PLAN_TOKEN: ${{ secrets.BILLING_PLAN_TOKEN }}
+          AUTODEV_CONTROL_PLANE: ${{ vars.AUTODEV_CONTROL_PLANE }}
+          AUTODEV_MINUTES_THRESHOLD: ${{ vars.AUTODEV_MINUTES_THRESHOLD }}
+        run: node autodev/bin/autodev-control-worker.mjs
